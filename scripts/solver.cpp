@@ -25,7 +25,6 @@ inline int ceil_ge(int p, int d, int q) {
 }
 
 int N;
-int target[MAXN];
 int seq[MAXN];
 int rem_vis[MAXN];
 int max_p[MAXN], max_q[MAXN];
@@ -35,11 +34,6 @@ long long nodes = 0;
 long long node_limit = 500'000'000'000LL;
 bool aborted = false;
 
-// Prefix locking state: locks the first (prev_N / 4) elements of prev_best
-// whenever prev_best is lexicographically <= target on that prefix.
-vector<int> prev_best;
-int lock_prefix = 0;
-
 // Depth-indexed scratch buffers (prevents stack overflow on Windows for N >= 140)
 int UB_buf[MAXN][MAXN];
 int LB_buf[MAXN][MAXN];
@@ -48,7 +42,7 @@ int active_i_buf[MAXN][MAXN];
 int mod_idx_buf[MAXN][MAXN], old_p_buf[MAXN][MAXN], old_q_buf[MAXN][MAXN];
 int next_jz_buf[MAXN][MAXN];
 
-void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, int jz_cnt) {
+void dfs(int m, const int* parent_UB, const int* just_zero, int jz_cnt) {
     if (found || aborted) return;
     if (++nodes > node_limit) {
         aborted = true;
@@ -59,10 +53,8 @@ void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, 
         for (int i = 0; i < N; i++) {
             if (rem_vis[i] != 0) return;
         }
-        if (strictly_less) {
-            found = true;
-            memcpy(found_seq, seq, N * sizeof(int));
-        }
+        found = true;
+        memcpy(found_seq, seq, N * sizeof(int));
         return;
     }
 
@@ -82,16 +74,6 @@ void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, 
         if (N == 1) LB[j] = 0;
         else if (j == 0 || j == N - 1) LB[j] = 1;
         else LB[j] = 2;
-    }
-    if (!strictly_less && UB[m] > target[m]) {
-        UB[m] = target[m];
-    }
-
-    // Force prev_best's first third directly (even when target[m] was suboptimal earlier)
-    if (m < lock_prefix) {
-        const int forced = prev_best[m];
-        if (forced < LB[m] || forced > UB[m]) return;
-        LB[m] = UB[m] = forced;
     }
 
     if (LB[m] > UB[m]) return;
@@ -197,7 +179,7 @@ void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, 
     if (sum_ub < rem_sum + 2 * (N - 1 - m)) return;
     if (sum_lb == sum_ub && ((sum_ub - rem_sum) & 1)) return;
 
-    // 6. Branch on v in [LB[m], UB[m]]
+    // 6. Branch on v in [LB[m], UB[m]] (ascending order guarantees first valid hit is lex-smallest)
     int* saved_rem = saved_rem_buf[m];
     if (m > 0) memcpy(saved_rem, rem_vis, m * sizeof(int));
 
@@ -242,7 +224,7 @@ void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, 
             const int rem_m = v - vis_left;
             if (rem_m >= min_rem_m && rem_m <= max_rem_m) {
                 rem_vis[m] = rem_m;
-                dfs(m + 1, strictly_less || (v < target[m]), UB, next_jz, next_jz_cnt);
+                dfs(m + 1, UB, next_jz, next_jz_cnt);
                 if (found || aborted) return;
             }
         }
@@ -256,63 +238,78 @@ void dfs(int m, bool strictly_less, const int* parent_UB, const int* just_zero, 
     }
 }
 
-int main() {
+void solve_for_n(int n, bool show_timing) {
+    if (n < 1 || n >= MAXN) {
+        cout << "// ERROR: n=" << n << " out of valid range [1, " << MAXN - 1 << "]\n";
+        cout.flush();
+        return;
+    }
+
+    N = n;
+    found = false;
+    aborted = false;
+    nodes = 0;
+
+    auto t0 = chrono::steady_clock::now();
+    dfs(0, nullptr, nullptr, 0);
+    auto t1 = chrono::steady_clock::now();
+    double ms = chrono::duration<double, milli>(t1 - t0).count();
+
+    if (found) {
+        for (int i = 0; i < N; i++) cout << found_seq[i] << (i + 1 == N ? "" : " ");
+        if (show_timing) {
+            cout << "  (n=" << N << ", nodes=" << nodes << ", " << ms << "ms)";
+        }
+        cout << "\n";
+    } else {
+        cout << "// " << (aborted ? "ABORTED" : "NONE") << " (n=" << N;
+        if (show_timing) {
+            cout << ", nodes=" << nodes << ", " << ms << "ms";
+        }
+        cout << ")\n";
+    }
+    cout.flush();
+}
+
+int main(int argc, char* argv[]) {
     ios::sync_with_stdio(false);
     cin.tie(nullptr);
 
-    string line;
-    while (getline(cin, line)) {
-        size_t comment_pos = line.find("//");
-        if (comment_pos != string::npos) line = line.substr(0, comment_pos);
+    bool show_timing = false;
+    vector<int> args;
 
-        istringstream iss(line);
-        vector<int> row;
-        int x;
-        while (iss >> x) row.push_back(x);
-        if (row.empty()) continue;
-
-        N = (int)row.size();
-        if (N >= MAXN) {
-            cout << "// ERROR: N=" << N << " exceeds MAXN=" << MAXN << "\n";
+    for (int i = 1; i < argc; i++) {
+        string arg = argv[i];
+        if (arg == "-t" || arg == "--timing") {
+            show_timing = true;
             continue;
         }
-        for (int i = 0; i < N; i++) target[i] = row[i];
-
-        // Lock up to (prev_N / 4) elements from prev_best whenever prev_best <= target
-        // lexicographically on that prefix (overrides early suboptimal terms in target).
-        lock_prefix = 0;
-        if (!prev_best.empty() && (int)prev_best.size() < N) {
-            int third = (int)prev_best.size() / 4;
-            bool leq = true;
-            for (int i = 0; i < third; i++) {
-                if (prev_best[i] < target[i]) break;
-                if (prev_best[i] > target[i]) {
-                    leq = false;
-                    break;
-                }
-            }
-            if (leq) lock_prefix = third;
+        try {
+            size_t pos = 0;
+            int val = stoi(arg, &pos);
+            if (pos != arg.size()) throw invalid_argument("trailing chars");
+            args.push_back(val);
+        } catch (...) {
+            cout << "// ERROR: Invalid argument '" << arg << "'\n";
+            return 1;
         }
-
-        found = false;
-        aborted = false;
-        nodes = 0;
-
-        auto t0 = chrono::steady_clock::now();
-        dfs(0, false, nullptr, nullptr, 0);
-        auto t1 = chrono::steady_clock::now();
-        double ms = chrono::duration<double, milli>(t1 - t0).count();
-
-        if (found) {
-            prev_best.assign(found_seq, found_seq + N);
-            for (int i = 0; i < N; i++) cout << found_seq[i] << (i + 1 == N ? "" : " ");
-            cout << "  // IMPROVED (n=" << N << ", lock=" << lock_prefix << ", nodes=" << nodes << ", " << ms << "ms)\n";
-        } else {
-            if (!aborted) prev_best.assign(target, target + N);
-            for (int i = 0; i < N; i++) cout << target[i] << (i + 1 == N ? "" : " ");
-            cout << "  // " << (aborted ? "ABORTED" : "OPTIMAL") << " (n=" << N << ", lock=" << lock_prefix << ", nodes=" << nodes << ", " << ms << "ms)\n";
-        }
-        cout.flush();
     }
+
+    if (args.empty() || args.size() > 2) {
+        cout << "Usage: " << argv[0] << " <n> | <start_n> <end_n>\n";
+        return 1;
+    }
+
+    if (args.size() == 1) {
+        solve_for_n(args[0], show_timing);
+    } else {
+        int a = args[0], b = args[1];
+        int step = (a <= b) ? 1 : -1;
+        for (int n = a; ; n += step) {
+            solve_for_n(n, show_timing);
+            if (n == b) break;
+        }
+    }
+
     return 0;
 }
